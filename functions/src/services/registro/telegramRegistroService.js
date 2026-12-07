@@ -1011,6 +1011,10 @@ async function procesarNuevoNumControl(telegramId, texto) {
  * Aplica el cambio de número de control una vez verificado el
  * correo institucional nuevo.
  *
+ * Si el cambio empezó al elegir otra carrera, el registro pendiente
+ * trae también la carrera, el semestre y el grupo nuevos, y todo se
+ * aplica junto: el número con la «C» y los datos académicos.
+ *
  * @param {string} telegramId ID de Telegram.
  * @param {Object} pendiente Registro pendiente ya verificado.
  * @return {Promise<void>}
@@ -1032,6 +1036,9 @@ async function finalizarCambioNumControl(telegramId, pendiente) {
     return;
   }
 
+  const cambiaCarrera = Boolean(pendiente.carreraId);
+  const academico = cambiaCarrera ? pendiente : estudiante;
+
   const cambiado = await cambiarNumeroControl(
       estudiante.numControl,
       pendiente.numControl,
@@ -1040,9 +1047,9 @@ async function finalizarCambioNumControl(telegramId, pendiente) {
         telegramId: estudiante.telegramId,
         correoInstitucional: pendiente.correoInstitucional,
         correoVerificado: true,
-        carreraId: estudiante.carreraId,
-        semestreId: estudiante.semestreId,
-        grupoId: estudiante.grupoId,
+        carreraId: academico.carreraId,
+        semestreId: academico.semestreId,
+        grupoId: academico.grupoId,
         fechaRegistro: estudiante.fechaRegistro,
       },
   );
@@ -1055,6 +1062,27 @@ async function finalizarCambioNumControl(telegramId, pendiente) {
         "Alguien registró ese número de control mientras " +
         "verificabas tu correo. Tus datos quedaron sin cambios; " +
         "contacta a tu coordinador.",
+    );
+
+    return;
+  }
+
+  if (cambiaCarrera) {
+    const carrera = await obtenerCarrera(academico.carreraId);
+
+    const numeroSemestre = await obtenerNumeroSemestre(
+        academico.carreraId,
+        academico.semestreId,
+    );
+
+    await enviarMensaje(
+        telegramId,
+        "✅ Cambio de carrera completado.\n\n" +
+        `🆔 Número de control: ${pendiente.numControl}\n` +
+        `📧 Correo: ${pendiente.correoInstitucional}\n` +
+        `🎓 Carrera: ${carrera ? carrera.nombre : academico.carreraId}\n` +
+        `📚 Semestre: ${numeroSemestre}\n` +
+        `👥 Grupo: ${academico.grupoId}`,
     );
 
     return;
@@ -1223,6 +1251,236 @@ async function guardarModificacion(
       `📚 Semestre: ${numeroSemestre}\n` +
       `👥 Grupo: ${grupoId}`,
   );
+}
+
+/**
+ * Indica si un número de control ya lleva la «C» de cambio de
+ * carrera.
+ *
+ * @param {string} numControl Número de control.
+ * @return {boolean}
+ */
+function tieneCambioDeCarrera(numControl) {
+  return String(numControl).toUpperCase().startsWith("C");
+}
+
+/**
+ * Termina la selección de carrera, semestre y grupo de un
+ * estudiante ya registrado.
+ *
+ * En el ITTG, quien cambia de carrera conserva su número de control
+ * con una «C» al inicio, y con él cambia su correo institucional.
+ * Por eso, si el estudiante eligió otra carrera y su número todavía
+ * no lleva la «C», antes de guardar se le pregunta si cambió de
+ * carrera: no se puede asumir, porque también puede estar
+ * corrigiendo la carrera que eligió mal al registrarse, y en ese
+ * caso su número con «C» no existe y el código nunca le llegaría.
+ *
+ * Si solo cambia de semestre o de grupo, o si su número ya lleva la
+ * «C» (un número no puede llevar dos), se guarda como siempre.
+ *
+ * @param {string} telegramId ID de Telegram.
+ * @param {string} carreraId ID de la carrera elegida.
+ * @param {string} semestreId ID del semestre elegido.
+ * @param {string} grupoId ID del grupo elegido.
+ * @return {Promise<void>}
+ */
+async function elegirGrupoModificacion(
+    telegramId,
+    carreraId,
+    semestreId,
+    grupoId,
+) {
+  const estudiante = await obtenerEstudiantePorTelegramId(
+      telegramId,
+  );
+
+  if (!estudiante) {
+    await enviarMensaje(
+        telegramId,
+        "No encontramos tu registro.",
+    );
+
+    return;
+  }
+
+  if (
+    carreraId === estudiante.carreraId ||
+    tieneCambioDeCarrera(estudiante.numControl)
+  ) {
+    await guardarModificacion(
+        telegramId,
+        carreraId,
+        semestreId,
+        grupoId,
+    );
+
+    return;
+  }
+
+  const numControlNuevo = `C${estudiante.numControl}`;
+
+  // La selección se guarda aquí y no en los botones: así la
+  // respuesta del estudiante no depende del largo del callback_data.
+  await guardarRegistroPendiente(
+      telegramId,
+      {
+        etapa: "confirmarCambioCarrera",
+        carreraId,
+        semestreId: String(semestreId),
+        grupoId,
+      },
+  );
+
+  await enviarMensaje(
+      telegramId,
+      "🎓 Elegiste una carrera distinta a la tuya.\n\n" +
+      "¿Cambiaste de carrera en el Tecnológico? En ese caso, tu " +
+      `número de control pasa a ser ${numControlNuevo} y te ` +
+      "enviaremos un código a " +
+      `${correoInstitucionalDe(numControlNuevo)} para confirmarlo.\n\n` +
+      "Si solo te equivocaste de carrera al registrarte, elige " +
+      "«No, solo corrijo mi carrera».",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              {
+                text: "✅ Sí, cambié de carrera",
+                callback_data: "editar:cambiocarrera",
+              },
+            ],
+            [
+              {
+                text: "✏️ No, solo corrijo mi carrera",
+                callback_data: "editar:corregircarrera",
+              },
+            ],
+            [
+              {
+                text: "↩️ Cancelar",
+                callback_data: "editar:cancelar",
+              },
+            ],
+          ],
+        },
+      },
+  );
+}
+
+/**
+ * Obtiene la selección que espera la respuesta a «¿Cambiaste de
+ * carrera?». Si ya no existe (por ejemplo, el estudiante pulsó un
+ * botón viejo o canceló), se lo dice y devuelve null.
+ *
+ * @param {string} telegramId ID de Telegram.
+ * @return {Promise<Object|null>}
+ */
+async function obtenerCambioCarreraPendiente(telegramId) {
+  const pendiente = await obtenerRegistroPendiente(telegramId);
+
+  if (!pendiente || pendiente.etapa !== "confirmarCambioCarrera") {
+    await enviarMensaje(
+        telegramId,
+        "Esta opción ya no es válida. Usa /registro para " +
+        "empezar de nuevo.",
+    );
+
+    return null;
+  }
+
+  return pendiente;
+}
+
+/**
+ * El estudiante confirmó que cambió de carrera: se calcula su
+ * número con la «C» y se envía el código al correo que le
+ * corresponde. Nada cambia hasta que escriba ese código; entonces
+ * se aplican juntos el número nuevo y la carrera, el semestre y el
+ * grupo que eligió (finalizarCambioNumControl).
+ *
+ * @param {string} telegramId ID de Telegram.
+ * @return {Promise<void>}
+ */
+async function confirmarCambioCarrera(telegramId) {
+  const pendiente = await obtenerCambioCarreraPendiente(telegramId);
+
+  if (!pendiente) {
+    return;
+  }
+
+  const estudiante = await obtenerEstudiantePorTelegramId(
+      telegramId,
+  );
+
+  if (!estudiante) {
+    await eliminarRegistroPendiente(telegramId);
+
+    await enviarMensaje(
+        telegramId,
+        "No encontramos tu registro. " +
+        "Utiliza /start para comenzar.",
+    );
+
+    return;
+  }
+
+  const numControl = `C${estudiante.numControl}`;
+
+  const ocupado = await obtenerEstudiantePorNumControl(
+      numControl,
+  );
+
+  if (ocupado) {
+    await eliminarRegistroPendiente(telegramId);
+
+    await enviarMensaje(
+        telegramId,
+        `El número de control ${numControl} ya está registrado ` +
+        "por otra persona. Tus datos quedaron sin cambios; " +
+        "contacta a tu coordinador.",
+    );
+
+    return;
+  }
+
+  await enviarCodigoVerificacion(
+      telegramId,
+      {
+        etapa: "codigo",
+        cambio: true,
+        numControlAnterior: estudiante.numControl,
+        numControl,
+        carreraId: pendiente.carreraId,
+        semestreId: pendiente.semestreId,
+        grupoId: pendiente.grupoId,
+        codigoEnvios: 0,
+      },
+  );
+}
+
+/**
+ * El estudiante solo corrige la carrera que eligió al registrarse:
+ * se guarda la selección sin tocar su número de control.
+ *
+ * @param {string} telegramId ID de Telegram.
+ * @return {Promise<void>}
+ */
+async function corregirCarrera(telegramId) {
+  const pendiente = await obtenerCambioCarreraPendiente(telegramId);
+
+  if (!pendiente) {
+    return;
+  }
+
+  await guardarModificacion(
+      telegramId,
+      pendiente.carreraId,
+      pendiente.semestreId,
+      pendiente.grupoId,
+  );
+
+  await eliminarRegistroPendiente(telegramId);
 }
 
 /**
@@ -2049,6 +2307,16 @@ async function procesarCallbackQuery(
     return;
   }
 
+  if (datos === "editar:cambiocarrera") {
+    await confirmarCambioCarrera(telegramId);
+    return;
+  }
+
+  if (datos === "editar:corregircarrera") {
+    await corregirCarrera(telegramId);
+    return;
+  }
+
   if (datos === "registro:reenviar") {
     const pendiente = await obtenerRegistroPendiente(telegramId);
 
@@ -2167,7 +2435,7 @@ async function procesarCallbackQuery(
     partes[1] === "grupo" &&
     partes.length === 5
   ) {
-    await guardarModificacion(
+    await elegirGrupoModificacion(
         telegramId,
         partes[2],
         partes[3],
